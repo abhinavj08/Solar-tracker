@@ -1,0 +1,29 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C / C++ / Arduino builds
+*.hex
+*.elf
+*.bin
+
+# Environments
+.env
+.venv
+env/
+venv/
+ENV/
+
+# Local databases and journals
+*.db
+*.db-journal
+*.sqlite3
+
+# IDEs
+.vscode/
+.idea/
+
+# Streamlit
+.streamlit/
+
