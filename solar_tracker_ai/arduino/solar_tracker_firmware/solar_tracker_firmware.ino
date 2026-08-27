@@ -1,27 +1,11 @@
-/**
- * =================================================================================================
- * PROJECT: Dual-Axis Solar Tracker with AI & Algorithmic Sun-Position Optimization
- * INSTITUTION: Chandigarh Engineering College, CGC University Mohali
- * DEPARTMENT: Computer Science & Engineering (B.Tech - 3rd Semester)
- * 
- * AUTHORS:
- *  - Abhinav Kumar Jaiswal (2546023)
- *  - Aryan Patel (2546081)
- *  - Aditya Saumya (2546040)
- * SUPERVISORS:
- *  - Dr. Ashima Shahi
- *  - Dr. Rubaljeet
- * 
- * DESCRIPTION:
- *  Embedded firmware for Arduino Uno R3 / Mega 2560 / ESP32.
- *  Features:
- *   1. 4-Quadrant LDR sampling for active closed-loop tracking during high visibility.
- *   2. INA219 I2C High-side Current & Voltage sensor for live PV generation monitoring.
- *   3. Intelligent Fallback Logic: Detects cloud cover / diffused light and suppresses
- *      actuator "hunting" by falling back to mathematical astronomical sun coordinates.
- *   4. Night-standby return-to-East positioning.
- *   5. Full bidirectional JSON Serial Telemetry interface with Python / Streamlit host.
- * =================================================================================================
+/*
+ * Dual-Axis Solar Tracker with Algorithmic Fallback
+ * Department of Computer Science & Engineering
+ * Engineering Clinics Project (B.Tech - 3rd Sem)
+ *
+ * Microcontroller: Arduino Uno / Mega / ESP32
+ * Sensors: 4x 5mm LDRs (A0-A3), INA219 Current/Power Monitor (I2C)
+ * Actuators: 2x SG90 / MG996R Servos (Pan/Tilt on D9/D10)
  */
 
 #include <Wire.h>
@@ -34,430 +18,322 @@
 
 #include <Adafruit_INA219.h>
 
-// =================================================================================================
-// PIN DEFINITIONS & HARDWARE CONSTANTS
-// =================================================================================================
-
-// LDR Pins (Analog Inputs)
+// Pin Configuration
 #if defined(ESP32)
-  const int PIN_LDR_TL = 34; // Top-Left
-  const int PIN_LDR_TR = 35; // Top-Right
-  const int PIN_LDR_BL = 32; // Bottom-Left
-  const int PIN_LDR_BR = 33; // Bottom-Right
-  const int PIN_SERVO_PAN  = 18; // Azimuth (Horizontal Pan)
-  const int PIN_SERVO_TILT = 19; // Elevation (Vertical Tilt)
+  const uint8_t PIN_LDR_TL = 34;
+  const uint8_t PIN_LDR_TR = 35;
+  const uint8_t PIN_LDR_BL = 32;
+  const uint8_t PIN_LDR_BR = 33;
+  const uint8_t PIN_SERVO_PAN  = 18;
+  const uint8_t PIN_SERVO_TILT = 19;
 #else
-  // Standard Arduino Uno / Mega
-  const int PIN_LDR_TL = A0; // Top-Left
-  const int PIN_LDR_TR = A1; // Top-Right
-  const int PIN_LDR_BL = A2; // Bottom-Left
-  const int PIN_LDR_BR = A3; // Bottom-Right
-  const int PIN_SERVO_PAN  = 9;  // Azimuth (Horizontal Pan)
-  const int PIN_SERVO_TILT = 10; // Elevation (Vertical Tilt)
+  const uint8_t PIN_LDR_TL = A0;
+  const uint8_t PIN_LDR_TR = A1;
+  const uint8_t PIN_LDR_BL = A2;
+  const uint8_t PIN_LDR_BR = A3;
+  const uint8_t PIN_SERVO_PAN  = 9;
+  const uint8_t PIN_SERVO_TILT = 10;
 #endif
 
-// Actuator Objects
-Servo servoPan;   // Azimuth (East-West)
-Servo servoTilt;  // Elevation (Horizon-Zenith)
-
-// INA219 Current & Voltage Sensor
+Servo servoPan;   // Horizontal (Azimuth)
+Servo servoTilt;  // Vertical (Elevation)
 Adafruit_INA219 ina219;
-bool hasINA219 = false;
+bool ina219_ready = false;
 
-// =================================================================================================
-// MECHANICAL & ALGORITHMIC TUNING PARAMETERS
-// =================================================================================================
+// Mechanical Safety Limits
+const int PAN_MIN  = 10;
+const int PAN_MAX  = 170;
+const int TILT_MIN = 20;
+const int TILT_MAX = 160;
 
-// Angular Range Limits (Protects wiring & mechanical joints)
-const int PAN_MIN  = 0;    // 0 deg = Full East
-const int PAN_MAX  = 180;  // 180 deg = Full West
-const int TILT_MIN = 15;   // 15 deg = Near Horizontal (Morning/Evening)
-const int TILT_MAX = 165;  // 165 deg = Maximum Elevation Tilt
+// Home / Sunrise Stance
+const int HOME_PAN  = 35;
+const int HOME_TILT = 45;
 
-// Default Morning Rest / Dawn Reset Position
-const int HOME_PAN  = 30;  // Point toward East
-const int HOME_TILT = 45;  // 45 degree tilt toward sunrise
+// Calibration & Tuning Parameters
+int tolerance_deadband = 20;   // Error threshold to trigger servo movement
+int cloud_threshold    = 175;  // ADC light average below which diffuse fallback activates
+int night_threshold    = 45;   // Deep darkness threshold for night park
+int step_size          = 1;    // Max degrees per control cycle (damps mechanical jerk)
 
-// Operating Thresholds (Configurable dynamically via Serial)
-int diffTolerance   = 25;   // Deadband to avoid micro-jitter (0-1023 analog scale)
-int cloudThreshold  = 180;  // Below this average LDR value => Cloud cover / diffused light
-int nightThreshold  = 60;   // Below this average LDR value => Night / darkness
-int maxStepPerCycle = 1;    // Max degrees moved per update loop (smooth speed damping)
+// Individual LDR calibration trim multipliers (compensates for resistor & sensor tolerance)
+float trim_tl = 1.00;
+float trim_tr = 1.00;
+float trim_bl = 1.00;
+float trim_br = 1.00;
 
-// System Operating Modes
-enum OperationalMode {
-  MODE_HYBRID_AUTO,       // Intelligent auto switching (Active LDR <-> Algorithmic <-> Night)
-  MODE_MANUAL,            // Commanded directly by Python UI sliders
-  MODE_FORCE_ALGO,        // Purely astronomical tracking (LDRs ignored)
-  MODE_CALIBRATION        // Diagnostic test mode
+// Operational States
+enum SystemMode {
+  MODE_AUTO,       // Hybrid: LDR closed-loop with algorithmic cloud suppression
+  MODE_MANUAL,     // Commanded directly via host UI
+  MODE_ALGO_ONLY   // Pure theoretical astronomical tracking
 };
 
-OperationalMode currentMode = MODE_HYBRID_AUTO;
-String activeStateString    = "ACTIVE_LDR";
-bool huntingSuppressed      = false;
+SystemMode current_mode = MODE_AUTO;
+const char* state_label = "ACTIVE_LDR";
+bool hunting_suppressed = false;
 
-// Current Servo Positions
-int currentPanAngle  = 90;
-int currentTiltAngle = 60;
+// Servo Positions
+int pos_pan  = HOME_PAN;
+int pos_tilt = HOME_TILT;
 
-// Commanded Target Angles (for algorithmic / manual mode)
-int targetAlgoPan  = 90;
-int targetAlgoTilt = 60;
-int targetManualPan  = 90;
-int targetManualTilt = 60;
+// Commanded targets (from python math engine or manual controls)
+int target_pan  = HOME_PAN;
+int target_tilt = HOME_TILT;
 
-// Sensor Readings Storage
-int rawTL = 0, rawTR = 0, rawBL = 0, rawBR = 0;
-int avgTop = 0, avgBottom = 0, avgLeft = 0, avgRight = 0;
-int avgAmbientLight = 0;
+// Filtered Sensor Values (Exponential Moving Average to suppress 50Hz lighting ripple)
+float f_tl = 500.0, f_tr = 500.0, f_bl = 500.0, f_br = 500.0;
+const float EMA_ALPHA = 0.25; // Smoothing factor (0.0 to 1.0)
 
-// Power Metrics (from INA219 or simulated fallback)
-float pvVoltage_V = 0.0f;
-float pvCurrent_mA = 0.0f;
-float pvPower_mW = 0.0f;
+int avg_light = 0;
+float pv_voltage_v = 0.0;
+float pv_current_ma = 0.0;
+float pv_power_mw = 0.0;
 
-// Loop Timing Management (Non-blocking)
-unsigned long lastControlTime   = 0;
-const unsigned long CONTROL_INTERVAL_MS = 60;  // Control loop runs @ ~16.6 Hz for smoothness
+// Non-blocking Timing
+unsigned long t_last_control = 0;
+const unsigned long CONTROL_DT = 50; // 20 Hz control loop
 
-unsigned long lastTelemetryTime = 0;
-const unsigned long TELEMETRY_INTERVAL_MS = 250; // Telemetry streamed every 250ms
+unsigned long t_last_telemetry = 0;
+const unsigned long TELEMETRY_DT = 250; // 4 Hz serial stream
 
-// Serial Buffer
-String inputStringBuffer = "";
-bool stringComplete = false;
-
-// =================================================================================================
-// SETUP
-// =================================================================================================
+String serial_rx_buf = "";
 
 void setup() {
   Serial.begin(115200);
-  while (!Serial && millis() < 2000) {
-    // Wait for serial monitor connection if native USB
-  }
+  serial_rx_buf.reserve(64);
 
-  // Initialize Servos
+  // Attach servos
   servoPan.attach(PIN_SERVO_PAN);
   servoTilt.attach(PIN_SERVO_TILT);
+  servoPan.write(pos_pan);
+  servoTilt.write(pos_tilt);
 
-  // Set to Initial Home Position
-  currentPanAngle  = HOME_PAN;
-  currentTiltAngle = HOME_TILT;
-  servoPan.write(currentPanAngle);
-  servoTilt.write(currentTiltAngle);
-
-  // Initialize I2C and INA219
+  // I2C Sensor Init
   Wire.begin();
   if (ina219.begin()) {
-    hasINA219 = true;
+    ina219_ready = true;
     ina219.setCalibration_32V_2A();
   } else {
-    hasINA219 = false;
+    ina219_ready = false;
   }
 
-  // Pre-allocate Serial String Buffer
-  inputStringBuffer.reserve(128);
-
-  // Send Boot Header
-  Serial.println(F("{\"event\":\"BOOT\",\"system\":\"Dual-Axis Solar Tracker AI\",\"version\":\"2.0.0\"}"));
+  delay(200);
+  Serial.println(F("{\"status\":\"INIT_OK\",\"firmware\":\"v2.3_hybrid\"}"));
 }
-
-// =================================================================================================
-// MAIN LOOP
-// =================================================================================================
 
 void loop() {
-  // 1. Process Incoming Commands from Python Serial
-  processIncomingSerial();
+  handleSerialInput();
 
-  unsigned long currentMillis = millis();
+  unsigned long now = millis();
 
-  // 2. Control Loop Execution
-  if (currentMillis - lastControlTime >= CONTROL_INTERVAL_MS) {
-    lastControlTime = currentMillis;
-    readSensors();
-    executeTrackingLogic();
-    applyActuatorLimits();
+  if (now - t_last_control >= CONTROL_DT) {
+    t_last_control = now;
+    sampleSensors();
+    runTrackingController();
+    updateServos();
   }
 
-  // 3. Telemetry Broadcast
-  if (currentMillis - lastTelemetryTime >= TELEMETRY_INTERVAL_MS) {
-    lastTelemetryTime = currentMillis;
-    broadcastTelemetryJSON();
+  if (now - t_last_telemetry >= TELEMETRY_DT) {
+    t_last_telemetry = now;
+    sendTelemetryPacket();
   }
 }
 
-// =================================================================================================
-// SENSOR ACQUISITION MODULE
-// =================================================================================================
+void sampleSensors() {
+  // Read raw ADC values
+  int raw_tl = analogRead(PIN_LDR_TL);
+  int raw_tr = analogRead(PIN_LDR_TR);
+  int raw_bl = analogRead(PIN_LDR_BL);
+  int raw_br = analogRead(PIN_LDR_BR);
 
-void readSensors() {
-  // Read 4-Quadrant Light Dependent Resistors
-  rawTL = analogRead(PIN_LDR_TL);
-  rawTR = analogRead(PIN_LDR_TR);
-  rawBL = analogRead(PIN_LDR_BL);
-  rawBR = analogRead(PIN_LDR_BR);
+  // Apply calibration trims and EMA low-pass filtering
+  f_tl = (EMA_ALPHA * (raw_tl * trim_tl)) + ((1.0 - EMA_ALPHA) * f_tl);
+  f_tr = (EMA_ALPHA * (raw_tr * trim_tr)) + ((1.0 - EMA_ALPHA) * f_tr);
+  f_bl = (EMA_ALPHA * (raw_bl * trim_bl)) + ((1.0 - EMA_ALPHA) * f_bl);
+  f_br = (EMA_ALPHA * (raw_br * trim_br)) + ((1.0 - EMA_ALPHA) * f_br);
 
-  // Calculate Quadrant Averages
-  avgTop    = (rawTL + rawTR) / 2;
-  avgBottom = (rawBL + rawBR) / 2;
-  avgLeft   = (rawTL + rawBL) / 2;
-  avgRight  = (rawTR + rawBR) / 2;
-  avgAmbientLight = (rawTL + rawTR + rawBL + rawBR) / 4;
+  avg_light = (int)((f_tl + f_tr + f_bl + f_br) / 4.0);
 
-  // Read INA219 Power Sensor
-  if (hasINA219) {
-    float shuntVoltage_mV = ina219.getShuntVoltage_mV();
-    float busVoltage_V   = ina219.getBusVoltage_V();
-    pvCurrent_mA         = ina219.getCurrent_mA();
-    pvVoltage_V          = busVoltage_V + (shuntVoltage_mV / 1000.0f);
-    pvPower_mW           = ina219.getPower_mW();
+  // Read INA219
+  if (ina219_ready) {
+    float bus_v = ina219.getBusVoltage_V();
+    float shunt_mv = ina219.getShuntVoltage_mV();
+    pv_voltage_v = bus_v + (shunt_mv / 1000.0);
+    pv_current_ma = ina219.getCurrent_mA();
+    pv_power_mw = ina219.getPower_mW();
 
-    // Prevent negative readings due to noise
-    if (pvCurrent_mA < 0) pvCurrent_mA = 0.0f;
-    if (pvPower_mW < 0) pvPower_mW = 0.0f;
+    if (pv_current_ma < 0) pv_current_ma = 0.0;
+    if (pv_power_mw < 0) pv_power_mw = 0.0;
   } else {
-    // Graceful fallback estimation based on light intensity if INA219 is unattached
-    // 5V panel scaled with light intensity
-    pvVoltage_V  = (avgAmbientLight / 1023.0f) * 5.8f;
-    pvCurrent_mA = (avgAmbientLight / 1023.0f) * 350.0f;
-    pvPower_mW   = pvVoltage_V * pvCurrent_mA;
+    // Estimator fallback when INA219 is unpopulated on test bench
+    pv_voltage_v = (avg_light / 1023.0) * 5.5;
+    pv_current_ma = (avg_light / 1023.0) * 280.0;
+    pv_power_mw = pv_voltage_v * pv_current_ma;
   }
 }
 
-// =================================================================================================
-// INTELLIGENT TRACKING CONTROL LOGIC
-// =================================================================================================
-
-void executeTrackingLogic() {
-  switch (currentMode) {
-
-    case MODE_HYBRID_AUTO: {
-      // -----------------------------------------------------------------------
-      // CASE A: NIGHT / DEEP DARKNESS (< nightThreshold)
-      // -----------------------------------------------------------------------
-      if (avgAmbientLight < nightThreshold) {
-        activeStateString = "NIGHT_STANDBY";
-        huntingSuppressed = true;
-
-        // Smoothly return panel to morning East stance
-        stepTowardsTarget(HOME_PAN, HOME_TILT);
-      }
-      // -----------------------------------------------------------------------
-      // CASE B: CLOUD COVER / LOW DIFFUSED LIGHT (nightThreshold <= light < cloudThreshold)
-      // -----------------------------------------------------------------------
-      else if (avgAmbientLight < cloudThreshold) {
-        activeStateString = "ALGORITHMIC_PREDICTIVE";
-        huntingSuppressed = true;
-
-        // In cloudy conditions, active LDRs hunt frantically due to diffused skylight.
-        // We SUPPRESS LDR tracking and lock/smoothly transition to theoretical sun coordinates.
-        stepTowardsTarget(targetAlgoPan, targetAlgoTilt);
-      }
-      // -----------------------------------------------------------------------
-      // CASE C: HIGH VISIBILITY / CLEAR SKY (light >= cloudThreshold)
-      // -----------------------------------------------------------------------
-      else {
-        activeStateString = "ACTIVE_LDR";
-        huntingSuppressed = false;
-
-        // Compute Error Deltas
-        int diffVertical   = avgTop - avgBottom;    // Positive => Top brighter (Tilt up)
-        int diffHorizontal = avgLeft - avgRight;    // Positive => Left brighter (Pan East)
-
-        // Elevation (Vertical Tilt) Adjustment
-        if (abs(diffVertical) > diffTolerance) {
-          if (diffVertical > 0) {
-            currentTiltAngle += maxStepPerCycle;
-          } else {
-            currentTiltAngle -= maxStepPerCycle;
-          }
-        }
-
-        // Azimuth (Horizontal Pan) Adjustment
-        if (abs(diffHorizontal) > diffTolerance) {
-          if (diffHorizontal > 0) {
-            currentPanAngle -= maxStepPerCycle; // Adjust according to physical mount orientation
-          } else {
-            currentPanAngle += maxStepPerCycle;
-          }
-        }
-      }
-      break;
+void runTrackingController() {
+  if (current_mode == MODE_AUTO) {
+    // State 1: Night Standby
+    if (avg_light < night_threshold) {
+      state_label = "NIGHT_PARK";
+      hunting_suppressed = true;
+      moveTowards(HOME_PAN, HOME_TILT);
+      return;
     }
 
-    case MODE_FORCE_ALGO: {
-      activeStateString = "FORCED_ASTRONOMICAL";
-      huntingSuppressed = true;
-      stepTowardsTarget(targetAlgoPan, targetAlgoTilt);
-      break;
+    // State 2: Cloud / Diffuse Lighting Fallback (Suppresses actuator oscillation)
+    if (avg_light < cloud_threshold) {
+      state_label = "ALGO_FALLBACK";
+      hunting_suppressed = true;
+      moveTowards(target_pan, target_tilt);
+      return;
     }
 
-    case MODE_MANUAL: {
-      activeStateString = "MANUAL_OVERRIDE";
-      huntingSuppressed = false;
-      stepTowardsTarget(targetManualPan, targetManualTilt);
-      break;
+    // State 3: Clear Sky Closed-Loop Active Tracking
+    state_label = "ACTIVE_LDR";
+    hunting_suppressed = false;
+
+    float top_avg   = (f_tl + f_tr) / 2.0;
+    float bot_avg   = (f_bl + f_br) / 2.0;
+    float left_avg  = (f_tl + f_bl) / 2.0;
+    float right_avg = (f_tr + f_br) / 2.0;
+
+    float err_vert  = top_avg - bot_avg;
+    float err_horiz = left_avg - right_avg;
+
+    // Adjust Elevation
+    if (abs(err_vert) > tolerance_deadband) {
+      if (err_vert > 0) pos_tilt += step_size;
+      else pos_tilt -= step_size;
     }
 
-    case MODE_CALIBRATION: {
-      activeStateString = "CALIBRATION_TEST";
-      huntingSuppressed = false;
-      break;
+    // Adjust Azimuth
+    if (abs(err_horiz) > tolerance_deadband) {
+      if (err_horiz > 0) pos_pan -= step_size;
+      else pos_pan += step_size;
     }
+  }
+  else if (current_mode == MODE_ALGO_ONLY) {
+    state_label = "FORCED_ASTRONOMICAL";
+    hunting_suppressed = true;
+    moveTowards(target_pan, target_tilt);
+  }
+  else if (current_mode == MODE_MANUAL) {
+    state_label = "MANUAL_HOLD";
+    hunting_suppressed = false;
+    moveTowards(target_pan, target_tilt);
   }
 }
 
-// =================================================================================================
-// SMOOTH STEPPING & ACTUATOR SAFETY CLAMPING
-// =================================================================================================
+void moveTowards(int t_pan, int t_tilt) {
+  t_pan  = constrain(t_pan, PAN_MIN, PAN_MAX);
+  t_tilt = constrain(t_tilt, TILT_MIN, TILT_MAX);
 
-void stepTowardsTarget(int targetPan, int targetTilt) {
-  // Clamp targets within safety limits
-  targetPan  = constrain(targetPan, PAN_MIN, PAN_MAX);
-  targetTilt = constrain(targetTilt, TILT_MIN, TILT_MAX);
+  if (pos_pan < t_pan) pos_pan = min(pos_pan + step_size, t_pan);
+  else if (pos_pan > t_pan) pos_pan = max(pos_pan - step_size, t_pan);
 
-  // Smooth Pan Step
-  if (currentPanAngle < targetPan) {
-    currentPanAngle = min(currentPanAngle + maxStepPerCycle, targetPan);
-  } else if (currentPanAngle > targetPan) {
-    currentPanAngle = max(currentPanAngle - maxStepPerCycle, targetPan);
-  }
-
-  // Smooth Tilt Step
-  if (currentTiltAngle < targetTilt) {
-    currentTiltAngle = min(currentTiltAngle + maxStepPerCycle, targetTilt);
-  } else if (currentTiltAngle > targetTilt) {
-    currentTiltAngle = max(currentTiltAngle - maxStepPerCycle, targetTilt);
-  }
+  if (pos_tilt < t_tilt) pos_tilt = min(pos_tilt + step_size, t_tilt);
+  else if (pos_tilt > t_tilt) pos_tilt = max(pos_tilt - step_size, t_tilt);
 }
 
-void applyActuatorLimits() {
-  // Enforce mechanical limit constraints
-  currentPanAngle  = constrain(currentPanAngle, PAN_MIN, PAN_MAX);
-  currentTiltAngle = constrain(currentTiltAngle, TILT_MIN, TILT_MAX);
+void updateServos() {
+  pos_pan  = constrain(pos_pan, PAN_MIN, PAN_MAX);
+  pos_tilt = constrain(pos_tilt, TILT_MIN, TILT_MAX);
 
-  // Write PWM signal to Servos
-  servoPan.write(currentPanAngle);
-  servoTilt.write(currentTiltAngle);
+  servoPan.write(pos_pan);
+  servoTilt.write(pos_tilt);
 }
 
-// =================================================================================================
-// SERIAL TELEMETRY JSON TRANSMISSION
-// =================================================================================================
-
-void broadcastTelemetryJSON() {
-  // Transmit clean JSON single-line packet for Python consumption
+void sendTelemetryPacket() {
   Serial.print(F("{\"ts\":"));
   Serial.print(millis());
   Serial.print(F(",\"tl\":"));
-  Serial.print(rawTL);
+  Serial.print((int)f_tl);
   Serial.print(F(",\"tr\":"));
-  Serial.print(rawTR);
+  Serial.print((int)f_tr);
   Serial.print(F(",\"bl\":"));
-  Serial.print(rawBL);
+  Serial.print((int)f_bl);
   Serial.print(F(",\"br\":"));
-  Serial.print(rawBR);
+  Serial.print((int)f_br);
   Serial.print(F(",\"avg\":"));
-  Serial.print(avgAmbientLight);
+  Serial.print(avg_light);
   Serial.print(F(",\"v_pv\":"));
-  Serial.print(pvVoltage_V, 2);
+  Serial.print(pv_voltage_v, 2);
   Serial.print(F(",\"i_pv\":"));
-  Serial.print(pvCurrent_mA, 1);
+  Serial.print(pv_current_ma, 1);
   Serial.print(F(",\"p_pv\":"));
-  Serial.print(pvPower_mW, 1);
+  Serial.print(pv_power_mw, 1);
   Serial.print(F(",\"pan\":"));
-  Serial.print(currentPanAngle);
+  Serial.print(pos_pan);
   Serial.print(F(",\"tilt\":"));
-  Serial.print(currentTiltAngle);
+  Serial.print(pos_tilt);
   Serial.print(F(",\"mode\":\""));
-  Serial.print(activeStateString);
+  Serial.print(state_label);
   Serial.print(F("\",\"hunting\":"));
-  Serial.print(huntingSuppressed ? F("true") : F("false"));
+  Serial.print(hunting_suppressed ? F("true") : F("false"));
   Serial.print(F(",\"ina\":"));
-  Serial.print(hasINA219 ? F("true") : F("false"));
+  Serial.print(ina219_ready ? F("true") : F("false"));
   Serial.println(F("}"));
 }
 
-// =================================================================================================
-// INCOMING SERIAL PARSING & PROTOCOL DECODER
-// =================================================================================================
-
-void processIncomingSerial() {
+void handleSerialInput() {
   while (Serial.available() > 0) {
-    char inChar = (char)Serial.read();
-    if (inChar == '\n' || inChar == '\r') {
-      if (inputStringBuffer.length() > 0) {
-        parseCommand(inputStringBuffer);
-        inputStringBuffer = "";
+    char c = (char)Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (serial_rx_buf.length() > 0) {
+        parseCommand(serial_rx_buf);
+        serial_rx_buf = "";
       }
     } else {
-      if (inputStringBuffer.length() < 120) {
-        inputStringBuffer += inChar;
-      }
+      if (serial_rx_buf.length() < 60) serial_rx_buf += c;
     }
   }
 }
 
 void parseCommand(String cmd) {
   cmd.trim();
-  if (cmd.length() == 0) return;
 
-  // Command 1: Mode Selection => "CMD:MODE:AUTO" | "CMD:MODE:MANUAL" | "CMD:MODE:ALGO"
   if (cmd.startsWith("CMD:MODE:")) {
-    String modeVal = cmd.substring(9);
-    if (modeVal == "AUTO") {
-      currentMode = MODE_HYBRID_AUTO;
-    } else if (modeVal == "MANUAL") {
-      currentMode = MODE_MANUAL;
-    } else if (modeVal == "ALGO") {
-      currentMode = MODE_FORCE_ALGO;
-    }
-    Serial.print(F("{\"ack\":\"MODE_SET\",\"mode\":\""));
-    Serial.print(modeVal);
-    Serial.println(F("\"}"));
+    String m = cmd.substring(9);
+    if (m == "AUTO") current_mode = MODE_AUTO;
+    else if (m == "MANUAL") current_mode = MODE_MANUAL;
+    else if (m == "ALGO") current_mode = MODE_ALGO_ONLY;
   }
-
-  // Command 2: Manual Position Override => "CMD:MANUAL:<pan>:<tilt>"
   else if (cmd.startsWith("CMD:MANUAL:")) {
-    int firstColon = cmd.indexOf(':', 11);
-    if (firstColon != -1) {
-      int panVal = cmd.substring(11, firstColon).toInt();
-      int tiltVal = cmd.substring(firstColon + 1).toInt();
-      targetManualPan  = constrain(panVal, PAN_MIN, PAN_MAX);
-      targetManualTilt = constrain(tiltVal, TILT_MIN, TILT_MAX);
-      currentMode = MODE_MANUAL;
-      Serial.println(F("{\"ack\":\"MANUAL_POS_UPDATED\"}"));
+    int idx = cmd.indexOf(':', 11);
+    if (idx != -1) {
+      target_pan = cmd.substring(11, idx).toInt();
+      target_tilt = cmd.substring(idx + 1).toInt();
+      current_mode = MODE_MANUAL;
     }
   }
-
-  // Command 3: Algorithmic Astronomical Angle Sync => "CMD:ASTRONOMY:<pan>:<tilt>"
   else if (cmd.startsWith("CMD:ASTRONOMY:")) {
-    int firstColon = cmd.indexOf(':', 14);
-    if (firstColon != -1) {
-      int panVal = cmd.substring(14, firstColon).toInt();
-      int tiltVal = cmd.substring(firstColon + 1).toInt();
-      targetAlgoPan  = constrain(panVal, PAN_MIN, PAN_MAX);
-      targetAlgoTilt = constrain(tiltVal, TILT_MIN, TILT_MAX);
+    int idx = cmd.indexOf(':', 14);
+    if (idx != -1) {
+      target_pan = cmd.substring(14, idx).toInt();
+      target_tilt = cmd.substring(idx + 1).toInt();
     }
   }
-
-  // Command 4: Thresholds & Parameters => "CMD:CONFIG:<cloud_thresh>:<tolerance>"
   else if (cmd.startsWith("CMD:CONFIG:")) {
-    int firstColon = cmd.indexOf(':', 11);
-    if (firstColon != -1) {
-      int cloudVal = cmd.substring(11, firstColon).toInt();
-      int tolVal   = cmd.substring(firstColon + 1).toInt();
-      cloudThreshold = cloudVal;
-      diffTolerance  = tolVal;
-      Serial.println(F("{\"ack\":\"CONFIG_SAVED\"}"));
+    int idx = cmd.indexOf(':', 11);
+    if (idx != -1) {
+      cloud_threshold    = cmd.substring(11, idx).toInt();
+      tolerance_deadband = cmd.substring(idx + 1).toInt();
     }
   }
-
-  // Command 5: Ping / Identification
-  else if (cmd.equalsIgnoreCase("PING")) {
-    Serial.println(F("{\"ack\":\"PONG\",\"device\":\"SOLAR_TRACKER_AI\"}"));
+  else if (cmd.startsWith("CMD:CAL:")) {
+    // Trim calibration values: CMD:CAL:1.02:0.98:1.00:1.01
+    // Allows balancing real mismatched LDRs from the UI
+    int p1 = cmd.indexOf(':', 8);
+    int p2 = cmd.indexOf(':', p1 + 1);
+    int p3 = cmd.indexOf(':', p2 + 1);
+    if (p1 != -1 && p2 != -1 && p3 != -1) {
+      trim_tl = cmd.substring(8, p1).toFloat();
+      trim_tr = cmd.substring(p1 + 1, p2).toFloat();
+      trim_bl = cmd.substring(p2 + 1, p3).toFloat();
+      trim_br = cmd.substring(p3 + 1).toFloat();
+    }
   }
 }
-

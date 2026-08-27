@@ -1,9 +1,7 @@
 """
-=================================================================================================
-TELEMETRY & HARDWARE COMMUNICATION SERVICE
-Manages background USB Serial thread, bi-directional commands, astronomical angle streaming,
-and full realistic hardware simulation fallback.
-=================================================================================================
+Telemetry & Serial Communication Engine
+Handles USB UART serial data acquisition, command packet encoding,
+and physical simulation fallback.
 """
 
 import time
@@ -46,24 +44,29 @@ class TelemetryService:
         
         self.solar_engine = SolarPositionEngine()
         
-        # Simulation parameters
-        self.sim_weather_condition = "Sunny / Clear" # "Sunny / Clear", "Cloudy / Overcast", "Night"
+        # State & Simulation Parameters
+        self.sim_weather_condition = "Clear Sunlight (Direct Beam)"
         self.sim_manual_pan = 90
         self.sim_manual_tilt = 60
-        self.sim_cloud_threshold = 180
-        self.sim_tolerance = 25
-        self.current_mode = "HYBRID_AUTO" # HYBRID_AUTO, MANUAL, FORCE_ALGO
+        self.sim_cloud_threshold = 175
+        self.sim_tolerance = 20
+        self.current_mode = "AUTO"
 
-        # Start the background data acquisition loop
+        # Sensor Trim Gains
+        self.trim_tl = 1.00
+        self.trim_tr = 1.00
+        self.trim_bl = 1.00
+        self.trim_br = 1.00
+
         self.start()
 
     def _get_default_packet(self) -> Dict[str, Any]:
         return {
             "timestamp": time.time(),
             "iso_time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "tl": 650, "tr": 645, "bl": 640, "br": 635,
-            "avg": 642,
-            "v_pv": 5.40, "i_pv": 220.0, "p_pv": 1188.0,
+            "tl": 620, "tr": 615, "bl": 618, "br": 612,
+            "avg": 616,
+            "v_pv": 5.24, "i_pv": 195.0, "p_pv": 1021.8,
             "pan": 90, "tilt": 60,
             "mode": "ACTIVE_LDR",
             "hunting": False,
@@ -76,25 +79,23 @@ class TelemetryService:
         }
 
     def list_available_ports(self) -> List[str]:
-        """Returns list of detected USB COM serial ports."""
         if not SERIAL_AVAILABLE:
             return []
         ports = serial.tools.list_ports.comports()
         return [p.device for p in ports]
 
     def connect_serial(self, port_name: str) -> bool:
-        """Attempts to open USB serial connection to the hardware board."""
         if not SERIAL_AVAILABLE:
             return False
         try:
             self.disconnect_serial()
             self.serial_port = serial.Serial(port_name, self.baud_rate, timeout=1.0)
-            time.sleep(2.0) # Allow Arduino reset time
+            time.sleep(2.0)
             self.connected_port = port_name
             self.is_simulation = False
             return True
         except Exception as e:
-            print(f"[ERROR] Failed to open port {port_name}: {e}")
+            print(f"[UART] Connect error on {port_name}: {e}")
             self.is_simulation = True
             self.connected_port = None
             return False
@@ -110,7 +111,6 @@ class TelemetryService:
         self.is_simulation = True
 
     def set_mode(self, mode: str):
-        """Sets tracking mode: 'AUTO', 'MANUAL', or 'ALGO'."""
         self.current_mode = mode
         if self.serial_port and self.serial_port.is_open:
             self._send_raw_command(f"CMD:MODE:{mode}\n")
@@ -127,6 +127,14 @@ class TelemetryService:
         if self.serial_port and self.serial_port.is_open:
             self._send_raw_command(f"CMD:CONFIG:{cloud_thresh}:{tolerance}\n")
 
+    def set_sensor_trims(self, tl: float, tr: float, bl: float, br: float):
+        self.trim_tl = tl
+        self.trim_tr = tr
+        self.trim_bl = bl
+        self.trim_br = br
+        if self.serial_port and self.serial_port.is_open:
+            self._send_raw_command(f"CMD:CAL:{tl:.2f}:{tr:.2f}:{bl:.2f}:{br:.2f}\n")
+
     def set_sim_weather(self, weather: str):
         self.sim_weather_condition = weather
 
@@ -135,7 +143,7 @@ class TelemetryService:
             if self.serial_port and self.serial_port.is_open:
                 self.serial_port.write(cmd_str.encode('utf-8'))
         except Exception as e:
-            print(f"[ERROR] Serial write failure: {e}")
+            print(f"[UART] TX error: {e}")
 
     def start(self):
         if not self.is_running:
@@ -155,10 +163,9 @@ class TelemetryService:
             now = time.time()
             astro_pos = self.solar_engine.calculate_sun_position()
 
-            # 1. Hardware Serial Mode
+            # Hardware Mode
             if self.serial_port and self.serial_port.is_open:
                 try:
-                    # Sync theoretical astronomical coordinates to Arduino periodically
                     if now - last_astro_sync >= 2.0:
                         last_astro_sync = now
                         self._send_raw_command(f"CMD:ASTRONOMY:{astro_pos['servo_pan_target']}:{astro_pos['servo_tilt_target']}\n")
@@ -183,10 +190,10 @@ class TelemetryService:
                         except json.JSONDecodeError:
                             pass
                 except Exception as e:
-                    print(f"[WARN] Serial read error: {e}")
+                    print(f"[UART] RX Frame drop: {e}")
                     self.disconnect_serial()
 
-            # 2. Simulator Fallback Mode
+            # Simulation Fallback
             else:
                 sim_packet = self._generate_simulated_step(astro_pos)
                 self.latest_data = sim_packet
@@ -198,48 +205,41 @@ class TelemetryService:
             time.sleep(0.1)
 
     def _generate_simulated_step(self, astro_pos: Dict[str, Any]) -> Dict[str, Any]:
-        """Synthesizes high-fidelity physical responses and environmental sensor data."""
         now = time.time()
         weather = self.sim_weather_condition
-
-        # Base light based on weather and sun elevation
         elevation = astro_pos["elevation_deg"]
-        
-        if weather == "Night" or elevation <= 0:
-            base_light = random.randint(15, 45)
-            mode = "NIGHT_STANDBY"
-            hunting = True
-            pan = 30 # Home East
-            tilt = 45
-            voltage = random.uniform(0.2, 0.6)
-            current = random.uniform(0.0, 5.0)
 
-        elif weather == "Cloudy / Overcast":
-            # Cloud cover: diffused light with random fluctuations
-            base_light = random.randint(90, 150)
+        if "Night" in weather or elevation <= 0:
+            base_light = random.randint(18, 38)
+            mode = "NIGHT_PARK"
+            hunting = True
+            pan = 35
+            tilt = 45
+            voltage = random.uniform(0.35, 0.65)
+            current = random.uniform(0.0, 4.0)
+
+        elif "Overcast" in weather:
+            base_light = random.randint(95, 145)
             if self.current_mode == "MANUAL":
-                mode = "MANUAL_OVERRIDE"
+                mode = "MANUAL_HOLD"
                 hunting = False
                 pan = self.sim_manual_pan
                 tilt = self.sim_manual_tilt
             else:
-                # Intelligent Algorithmic stance kicks in!
-                mode = "ALGORITHMIC_PREDICTIVE"
-                hunting = True # Hunting is suppressed!
-                # Aligns with theoretical astronomical trajectory
+                mode = "ALGO_FALLBACK"
+                hunting = True
                 pan = astro_pos["servo_pan_target"]
                 tilt = astro_pos["servo_tilt_target"]
 
-            # Diffused power generation
-            voltage = random.uniform(3.8, 4.4)
-            current = random.uniform(40.0, 85.0)
+            voltage = random.uniform(3.7, 4.2)
+            current = random.uniform(35.0, 70.0)
 
-        else: # "Sunny / Clear"
-            base_light = int(600 + (elevation / 90.0) * 350 + random.randint(-15, 15))
-            base_light = max(100, min(1010, base_light))
+        else: # Clear Sunlight
+            base_light = int(580 + (elevation / 90.0) * 380 + random.randint(-12, 12))
+            base_light = max(100, min(1000, base_light))
 
             if self.current_mode == "MANUAL":
-                mode = "MANUAL_OVERRIDE"
+                mode = "MANUAL_HOLD"
                 hunting = False
                 pan = self.sim_manual_pan
                 tilt = self.sim_manual_tilt
@@ -251,19 +251,17 @@ class TelemetryService:
             else:
                 mode = "ACTIVE_LDR"
                 hunting = False
-                # Tracking aligns perfectly with sun with tiny realistic tracking noise
                 pan = astro_pos["servo_pan_target"] + random.randint(-1, 1)
                 tilt = astro_pos["servo_tilt_target"] + random.randint(-1, 1)
 
-            # High power generation
-            voltage = round(5.2 + (elevation / 90.0) * 0.7 + random.uniform(-0.05, 0.05), 2)
-            current = round(180.0 + (elevation / 90.0) * 160.0 + random.uniform(-5.0, 5.0), 1)
+            voltage = round(5.0 + (elevation / 90.0) * 0.8 + random.uniform(-0.04, 0.04), 2)
+            current = round(170.0 + (elevation / 90.0) * 150.0 + random.uniform(-4.0, 4.0), 1)
 
-        # 4 Quadrant LDR values around the base light
-        tl = max(0, min(1023, base_light + random.randint(-8, 8)))
-        tr = max(0, min(1023, base_light + random.randint(-8, 8)))
-        bl = max(0, min(1023, base_light + random.randint(-8, 8)))
-        br = max(0, min(1023, base_light + random.randint(-8, 8)))
+        # Apply sensor gain trims & analog noise
+        tl = int(max(0, min(1023, (base_light + random.randint(-6, 6)) * self.trim_tl)))
+        tr = int(max(0, min(1023, (base_light + random.randint(-6, 6)) * self.trim_tr)))
+        bl = int(max(0, min(1023, (base_light + random.randint(-6, 6)) * self.trim_bl)))
+        br = int(max(0, min(1023, (base_light + random.randint(-6, 6)) * self.trim_br)))
         avg_light = (tl + tr + bl + br) // 4
         power = round(voltage * current, 1)
 
@@ -286,4 +284,3 @@ class TelemetryService:
             "elevation_deg": astro_pos["elevation_deg"],
             "azimuth_deg": astro_pos["azimuth_deg"]
         }
-
